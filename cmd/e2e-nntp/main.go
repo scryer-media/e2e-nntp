@@ -69,6 +69,7 @@ func serve(arguments []string) {
 	enableTestControl := flags.Bool("enable-test-control", boolEnvironment("NNTP_ENABLE_TEST_CONTROL", false), "enable authenticated synthetic test-control commands")
 	chaosValue := flags.String("chaos", os.Getenv("NNTP_CHAOS"), "initial synthetic chaos configuration")
 	chaosSeed := flags.Int64("chaos-seed", int64Environment("NNTP_CHAOS_SEED", 1), "deterministic synthetic chaos seed")
+	postingValue := flags.String("posting", os.Getenv("NNTP_POSTING"), "initial posting configuration (mode=compat|strict,...)")
 	tlsCertificate := flags.String("tls-cert", os.Getenv("NNTP_TLS_CERT_FILE"), "TLS certificate file")
 	tlsKey := flags.String("tls-key", os.Getenv("NNTP_TLS_KEY_FILE"), "TLS private key file")
 	generateTestTLS := flags.Bool("generate-test-tls", boolEnvironment("NNTP_GENERATE_TEST_TLS", false), "generate reusable synthetic TLS material")
@@ -88,6 +89,10 @@ func serve(arguments []string) {
 		fatal(err)
 	}
 	chaos, err := nntp.ParseChaos(*chaosValue)
+	if err != nil {
+		fatal(err)
+	}
+	posting, err := nntp.ParsePosting(*postingValue)
 	if err != nil {
 		fatal(err)
 	}
@@ -119,6 +124,7 @@ func serve(arguments []string) {
 		EnableTestControl: *enableTestControl,
 		Chaos:             chaos,
 		ChaosSeed:         *chaosSeed,
+		Posting:           posting,
 	})
 	if err != nil {
 		fatal(err)

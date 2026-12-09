@@ -89,15 +89,81 @@ Compose health check; it does not require credentials or test controls.
 ## Test controls
 
 Standard NNTP operations are always available. `CHAOS`, `METRICS`, `DELETE`,
-`DELETEID`, and `RELOAD` are nonstandard test controls. They are unavailable
-unless `--enable-test-control` is set and require successful NNTP
-authentication. Go callers have equivalent `Server` methods.
+`DELETEID`, `RELOAD`, `POSTING`, `FAULT`, `LIMIT`, `EVENTS`, and `RESET` are
+nonstandard test controls. They are unavailable unless `--enable-test-control`
+is set and require successful NNTP authentication. Go callers have equivalent
+`Server` methods.
 
 `CHAOS hold_body=<lines>` serves that many more body lines, then blocks every
 `BODY` before its next line until a configuration without a hold arrives.
 `CHAOS hold_ids=<id1>;<id2>` blocks only the named articles' `BODY` after the
 `222` line; a configuration that no longer names an ID, or `CHAOS off`,
 releases every held body.
+
+## Posting
+
+`--posting` (or `NNTP_POSTING`, or `Config.Posting`) sets the posting
+behaviour at start; `POSTING` reads it back, `POSTING key=value,...` changes
+the named settings, and `POSTING default` restores the start settings. Lists
+use `;`.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `mode` | `compat` | `compat` accepts any article with a Message-ID, as earlier releases did. `strict` validates as an injecting server. |
+| `inject` | `off` | Strict: store `Path`, `Injection-Date` and `Xref`; drop client `Xref`, `Injection-*` and `NNTP-Posting-*`. |
+| `path` | `e2e-nntp` | Server name in `Path`, `Xref` and generated Message-IDs. |
+| `groups` | any | Strict: the only groups an article may name. |
+| `max_bytes`, `max_groups` | `0` (none) | Strict: article size and crosspost limits. |
+| `date_future`, `date_past` | `24h`, 30 years | Strict: allowed Date window around the server clock; `off` removes a side. |
+| `posting` | `on` | `off` greets `201` and answers `POST` with `440`. |
+| `no_post_users` | none | Users who may log in but get `440`. |
+| `require_tls` | `off` | `AUTHINFO`, `POST` and `IHAVE` answer `483` on the plaintext listener. |
+| `ihave` | `off` | Enables `IHAVE` (`335`, `235`, `435`, `437`). |
+| `rate`, `user_rate` | `0` (none) | Bytes per second for reading articles, per connection or per user. |
+
+Strict mode answers `340`, then `240 <message-id> Article posted` or `441`
+with the reason, after reading the whole article. It refuses missing or empty
+From, Newsgroups or Subject; a malformed From, newsgroup or Message-ID; a
+duplicate Message-ID; a header or body line over 998 octets; a header line
+with no colon or space, an orphan continuation, a control byte, or a bare CR
+or LF; no blank line after the headers; an empty body; a Date that does not
+parse or falls outside the window; and a repeated single-use header. It adds a
+Message-ID and Date when absent. It also limits command lines to 512 octets
+(`501`), lists only `POST`/`IHAVE` when allowed in `CAPABILITIES`, and answers
+`STAT`, `HEAD`, `BODY` and `ARTICLE` syntax errors with `412`, `420`, `423`
+or `501`.
+
+`FAULT ADD <stage> <options> [text=<reply text>]` arms a deterministic fault
+and answers its id; `FAULT LIST` and `FAULT CLEAR <id>|ALL` manage them.
+`text=` takes the rest of the line. A fault fires once unless `count=<n>` or
+`sticky`; the lowest armed id that matches fires.
+
+| Stage | Actions |
+| --- | --- |
+| `greeting` | `reply=<code>` then close, `action=drop` |
+| `auth` | `reply=<code>` (481, 482, 502, ...), `action=drop` |
+| `command` (POST, IHAVE) | `reply=<code>` [`close`], `action=stall delay=<d>`, `action=drop` |
+| `article` | `action=stall delay=<d>`, `action=drop`, `action=interject reply=<code> then=read\|close`; each after `bytes=<k>` |
+| `reply` | `reply=<code>` or `family=duplicate\|rejected\|toomany\|failed`, `store=yes\|no`, `close`; `action=stall delay=<d>` [`reply=<code>`]; `action=malformed\|overlong\|garbage\|drop` |
+| `propagation` | `action=hide` with `for=<d>`, `checks=<k>` or `never`: checks answer `430` |
+| `check` (STAT, HEAD, BODY, ARTICLE) | `reply=<code>`, `action=statid statid=other\|none` |
+
+Selectors: `count=<n>`, `sticky`, `msgid=<id>`, `user=<name>`,
+`kth=<n>` (the nth post, check or login on a connection), `every=<n>`,
+`chance=<percent> seed=<n>`, and `cmd=<command>`. `FAULT CLEAR` and `RESET`
+release stalls in progress.
+
+`LIMIT GREETING n=<n> [reply=<code>] text=<text>` refuses greetings while more
+than `n` connections are open. `LIMIT USER n=<n> [user=<name>] [reply=<code>]
+[close] text=<text>` refuses a login past `n` logged-in connections of a user;
+seats are released when connections close. `LIMIT` lists both; `LIMIT OFF`
+clears them.
+
+`RESET` clears faults, limits and propagation holds, releases stalls, and
+restores the start posting settings. `METRICS POSTING` answers posting
+counters as JSON; `METRICS RESET` also clears them and the event log.
+`EVENTS [n]` answers the last `n` (default 50, at most 1024) posting events,
+one `key=value` line each, then `.`.
 
 ## Session limits
 
@@ -106,9 +172,10 @@ Every session line — commands and posted article lines alike — must fit in t
 `441 Posting failed` mid-article) and the session is closed, so a client that
 never sends a terminator cannot make the server buffer an unbounded amount of
 data before authenticating. NNTP commands are limited to 512 octets and
-article lines to 1,000, so conforming clients never reach the cap. There is no
-idle timeout and no article-size limit for authenticated posters; keep the
-listener on a private test network as [SECURITY.md](SECURITY.md) describes.
+article lines to 1,000, so conforming clients never reach the cap; strict
+posting mode enforces both. There is no idle timeout, and no article-size
+limit unless strict mode sets `max_bytes`; keep the listener on a private test
+network as [SECURITY.md](SECURITY.md) describes.
 
 ## Public-surface policy
 

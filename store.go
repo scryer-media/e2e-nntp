@@ -1,11 +1,9 @@
 package nntp
 
 import (
-	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -135,67 +133,6 @@ func (store *articleStore) reload() (int, error) {
 	}
 	store.articles = articles
 	return len(articles), nil
-}
-
-func readPostedArticle(reader *bufio.Reader, directory string) (messageID, temporaryPath string, written int, err error) {
-	temporary, err := os.CreateTemp(directory, ".incoming-*")
-	if err != nil {
-		return "", "", 0, fmt.Errorf("create temporary article: %w", err)
-	}
-	temporaryPath = temporary.Name()
-	writer := bufio.NewWriter(temporary)
-	cleanup := func(cause error) (string, string, int, error) {
-		_ = writer.Flush()
-		_ = temporary.Close()
-		_ = os.Remove(temporaryPath)
-		return "", "", written, cause
-	}
-
-	var header bytes.Buffer
-	inHeaders := true
-	for {
-		line, readErr := readLine(reader)
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				return cleanup(errors.New("posting connection ended before terminator"))
-			}
-			return cleanup(readErr)
-		}
-		line = strings.TrimRight(line, "\r\n")
-		if line == "." {
-			break
-		}
-		if strings.HasPrefix(line, "..") {
-			line = line[1:]
-		}
-		if inHeaders {
-			if line == "" {
-				inHeaders = false
-			} else {
-				header.WriteString(line)
-				header.WriteByte('\n')
-			}
-		}
-		count, writeErr := writer.WriteString(line + "\r\n")
-		written += count
-		if writeErr != nil {
-			return cleanup(writeErr)
-		}
-	}
-	if err := writer.Flush(); err != nil {
-		return cleanup(err)
-	}
-	if err := temporary.Sync(); err != nil {
-		return cleanup(err)
-	}
-	if err := temporary.Close(); err != nil {
-		return cleanup(err)
-	}
-	messageID = messageIDFromHeaders(header.String())
-	if messageID == "" {
-		return cleanup(errors.New("posted article has no message ID"))
-	}
-	return messageID, temporaryPath, written, nil
 }
 
 func messageIDFromHeaders(headers string) string {

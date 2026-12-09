@@ -31,14 +31,19 @@ func (credentials Credentials) matches(username, password string) bool {
 
 // Config controls one independent server instance.
 type Config struct {
-	DataDir           string
-	ListenAddr        string
-	TLS               TLSConfig
-	Credentials       Credentials
+	DataDir     string
+	ListenAddr  string
+	TLS         TLSConfig
+	Credentials Credentials
+	// Accounts are further logins with the same rights as Credentials.
+	Accounts          []Credentials
 	Pipelining        bool
 	EnableTestControl bool
 	Chaos             ChaosConfig
 	ChaosSeed         int64
+	// Posting controls POST and IHAVE. The zero value keeps the historical
+	// compat behaviour.
+	Posting PostingConfig
 }
 
 func (config Config) normalized() (Config, error) {
@@ -61,6 +66,14 @@ func (config Config) normalized() (Config, error) {
 	}
 	if err := config.Chaos.Validate(); err != nil {
 		return Config{}, fmt.Errorf("validate chaos configuration: %w", err)
+	}
+	for _, account := range config.Accounts {
+		if strings.TrimSpace(account.Username) == "" || account.Password == "" {
+			return Config{}, errors.New("every account needs a username and a password")
+		}
+	}
+	if err := config.Posting.Validate(); err != nil {
+		return Config{}, fmt.Errorf("validate posting configuration: %w", err)
 	}
 	if err := config.TLS.Validate(); err != nil {
 		return Config{}, fmt.Errorf("validate TLS configuration: %w", err)
