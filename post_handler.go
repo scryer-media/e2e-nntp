@@ -22,11 +22,26 @@ type session struct {
 	claimed        string
 	pendingUser    string
 	reauthRequired bool
-	groupSelected  bool
-	posts          int
-	checks         int
-	logins         int
-	bucket         rateBucket
+	// control marks the test-control channel: MODE CONTROL as the first
+	// command. Limits and auth faults never apply to it.
+	control bool
+	// peerFrom is the address a peer announced with MODE PEER; articles it
+	// sends are not offered back to it.
+	peerFrom      string
+	groupSelected bool
+	posts         int
+	checks        int
+	logins        int
+	bucket        rateBucket
+}
+
+// fireUnlessControl fires a fault for a session that is not the control
+// channel.
+func (server *Server) fireUnlessControl(sess *session, event faultEvent) *Fault {
+	if sess.control {
+		return nil
+	}
+	return server.fire(event)
 }
 
 func (server *Server) postingSettings() PostingConfig {
@@ -122,8 +137,10 @@ func (server *Server) handlePosting(sess *session, command, argument string) boo
 	event.stage = FaultCommand
 	if fault := server.fire(event); fault != nil {
 		switch fault.Action {
-		case ActionReply:
-			server.postReply(sess, command, messageID, "command", fault.replyLine(), false, fault.ID)
+		case ActionReply, ActionMalformed, ActionOverlong, ActionGarbage:
+			reply := fault.wireReply()
+			writeRaw(sess.writer, []byte(reply+"\r\n"))
+			server.record(sess, command, messageID, "command", reply, false, fault.ID)
 			return !fault.Close
 		case ActionDrop:
 			server.record(sess, command, messageID, "command", "", false, fault.ID)
@@ -312,6 +329,7 @@ func (server *Server) commit(sess *session, settings PostingConfig, messageID, t
 		return &refuseStorage
 	}
 	server.postingCounters.update(func(metrics *PostingMetrics) { metrics.Stored++ })
+	server.offerToPeers(messageID, sess.peerFrom)
 	return nil
 }
 
@@ -350,31 +368,36 @@ func (server *Server) faultedReply(sess *session, settings PostingConfig, comman
 	} else {
 		_ = os.Remove(temporaryPath)
 	}
-	var reply string
-	switch fault.Action {
-	case ActionDrop:
+	if fault.Action == ActionDrop {
 		server.record(sess, command, messageID, "reply", "", stored, fault.ID)
 		return false
+	}
+	reply := fault.wireReply()
+	writeRaw(sess.writer, []byte(reply+"\r\n"))
+	server.record(sess, command, messageID, "reply", reply, stored, fault.ID)
+	return !fault.Close
+}
+
+// wireReply is what a reply-carrying fault sends: its reply line, or a
+// malformed, overlong or garbage reply.
+func (fault *Fault) wireReply() string {
+	switch fault.Action {
 	case ActionMalformed:
-		reply = "2X0 article posted"
+		return "2X0 article posted"
 	case ActionOverlong:
 		code := fault.Code
 		if code == 0 {
 			code = 441
 		}
-		reply = strconv.Itoa(code) + " " + strings.Repeat("x", 16*1024)
+		return strconv.Itoa(code) + " " + strings.Repeat("x", 16*1024)
 	case ActionGarbage:
 		code := fault.Code
 		if code == 0 {
 			code = 299
 		}
-		reply = strconv.Itoa(code) + " garbage follows\r\n%%% not a reply\r\n\x01\x02 binary noise\r\n."
-	default:
-		reply = fault.replyLine()
+		return strconv.Itoa(code) + " garbage follows\r\n%%% not a reply\r\n\x01\x02 binary noise\r\n."
 	}
-	writeRaw(sess.writer, []byte(reply+"\r\n"))
-	server.record(sess, command, messageID, "reply", reply, stored, fault.ID)
-	return !fault.Close
+	return fault.replyLine()
 }
 
 // strictHeaderBlock returns the header lines a strict server stores: the

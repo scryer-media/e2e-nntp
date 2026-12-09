@@ -580,7 +580,7 @@ func TestPostingControlReadsBackAndRestores(t *testing.T) {
 	server := startPostingServer(t, PostingConfig{}, newFakeClock(false))
 	client := dialFixtureClient(t, server.PlaintextAddr())
 	authenticateFixtureClient(t, client)
-	compat := "290 mode=compat,inject=off,path=e2e-nntp,groups=,max_bytes=0,max_groups=0,date_future=24h0m0s,date_past=262800h0m0s,posting=on,no_post_users=,require_tls=off,ihave=off,rate=0,user_rate=0"
+	compat := "290 mode=compat,inject=off,path=e2e-nntp,groups=,max_bytes=0,max_groups=0,date_future=24h0m0s,date_past=262800h0m0s,posting=on,no_post_users=,require_tls=off,ihave=off,rate=0,user_rate=0,peers=,peer_delay=0s"
 	if reply := control(t, client, "POSTING"); reply != compat {
 		t.Fatalf("POSTING = %q", reply)
 	}
@@ -603,18 +603,18 @@ func TestPostingControlReadsBackAndRestores(t *testing.T) {
 }
 
 func TestParsePosting(t *testing.T) {
-	config, err := ParsePosting("mode=strict,inject=on,path=news.example.test,groups=a.b;c.d,max_bytes=10,max_groups=2,date_future=1h,date_past=off,posting=off,no_post_users=x;y,require_tls=on,ihave=on,rate=5,user_rate=6")
+	config, err := ParsePosting("mode=strict,inject=on,path=news.example.test,groups=a.b;c.d,max_bytes=10,max_groups=2,date_future=1h,date_past=off,posting=off,no_post_users=x;y,require_tls=on,ihave=on,rate=5,user_rate=6,peers=127.0.0.1:1190;localhost:1191,peer_delay=2s")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if config.String() != "mode=strict,inject=on,path=news.example.test,groups=a.b;c.d,max_bytes=10,max_groups=2,date_future=1h0m0s,date_past=off,posting=off,no_post_users=x;y,require_tls=on,ihave=on,rate=5,user_rate=6" {
+	if config.String() != "mode=strict,inject=on,path=news.example.test,groups=a.b;c.d,max_bytes=10,max_groups=2,date_future=1h0m0s,date_past=off,posting=off,no_post_users=x;y,require_tls=on,ihave=on,rate=5,user_rate=6,peers=127.0.0.1:1190;localhost:1191,peer_delay=2s" {
 		t.Fatalf("round trip = %s", config.String())
 	}
 	reparsed, err := ParsePosting(config.String())
 	if err != nil || reparsed.String() != config.String() {
 		t.Fatalf("reparse = %s (%v)", reparsed.String(), err)
 	}
-	for _, bad := range []string{"mode=loud", "groups=a..b", "max_bytes=-1", "nonsense", "path=bad path"} {
+	for _, bad := range []string{"mode=loud", "groups=a..b", "max_bytes=-1", "nonsense", "path=bad path", "peers=news.example.test:119", "peers=127.0.0.1", "peer_delay=-1s"} {
 		if _, err := ParsePosting(bad); err == nil {
 			t.Fatalf("ParsePosting(%q) accepted", bad)
 		}

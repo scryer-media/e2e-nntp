@@ -90,7 +90,7 @@ var replyFamilies = map[string]string{
 var stageActions = map[FaultStage][]FaultAction{
 	FaultGreeting:    {ActionReply, ActionDrop},
 	FaultAuth:        {ActionReply, ActionDrop},
-	FaultCommand:     {ActionReply, ActionStall, ActionDrop},
+	FaultCommand:     {ActionReply, ActionStall, ActionDrop, ActionMalformed, ActionOverlong, ActionGarbage},
 	FaultArticle:     {ActionStall, ActionDrop, ActionInterject},
 	FaultReply:       {ActionReply, ActionStall, ActionDrop, ActionMalformed, ActionOverlong, ActionGarbage},
 	FaultPropagation: {ActionHide},
@@ -431,7 +431,8 @@ func (server *Server) ClearFaults() (int, error) {
 }
 
 // ResetPosting disarms every fault, limit and propagation hold, releases
-// every stall, and restores the posting settings the server started with.
+// every stall, and restores the posting and chaos settings the server started
+// with.
 func (server *Server) ResetPosting() error {
 	if err := server.requireTestControl(); err != nil {
 		return err
@@ -447,6 +448,9 @@ func (server *Server) ResetPosting() error {
 	server.postingMu.Lock()
 	server.posting = server.config.Posting
 	server.postingMu.Unlock()
+	server.chaosMu.Lock()
+	server.setChaosLocked(server.config.Chaos)
+	server.chaosMu.Unlock()
 	return nil
 }
 

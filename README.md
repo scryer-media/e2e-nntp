@@ -94,6 +94,17 @@ nonstandard test controls. They are unavailable unless `--enable-test-control`
 is set and require successful NNTP authentication. Go callers have equivalent
 `Server` methods.
 
+A connection whose first command is `MODE CONTROL` is a control channel:
+`200 Control channel, not counted as a session`. A control channel is not
+counted by session peaks or by `LIMIT GREETING`, holds no `LIMIT USER` seat and
+is never refused by one, and is exempt from `greeting` and `auth` faults. A
+refused greeting (a `greeting` fault or `LIMIT GREETING`) sends its reply, or
+nothing for `action=drop`, then reads one line: `MODE CONTROL` continues as a
+control channel, and anything else, or the client closing its side, closes
+the connection. Send `MODE CONTROL` before reading the greeting so a test can
+always clear what it armed. `CHAOS greet_400`, `max_conns` and `reject_auth`
+still apply to control channels.
+
 `CHAOS hold_body=<lines>` serves that many more body lines, then blocks every
 `BODY` before its next line until a configuration without a hold arrives.
 `CHAOS hold_ids=<id1>;<id2>` blocks only the named articles' `BODY` after the
@@ -120,6 +131,8 @@ use `;`.
 | `require_tls` | `off` | `AUTHINFO`, `POST` and `IHAVE` answer `483` on the plaintext listener. |
 | `ihave` | `off` | Enables `IHAVE` (`335`, `235`, `435`, `437`). |
 | `rate`, `user_rate` | `0` (none) | Bytes per second for reading articles, per connection or per user. |
+| `peers` | none | Loopback `host:port` addresses of other instances; see Peering. |
+| `peer_delay` | `0s` | How long after storing an article it is offered to peers. |
 
 Strict mode answers `340`, then `240 <message-id> Article posted` or `441`
 with the reason, after reading the whole article. It refuses missing or empty
@@ -142,7 +155,7 @@ and answers its id; `FAULT LIST` and `FAULT CLEAR <id>|ALL` manage them.
 | --- | --- |
 | `greeting` | `reply=<code>` then close, `action=drop` |
 | `auth` | `reply=<code>` (481, 482, 502, ...), `action=drop` |
-| `command` (POST, IHAVE) | `reply=<code>` [`close`], `action=stall delay=<d>`, `action=drop` |
+| `command` (POST, IHAVE) | `reply=<code>` [`close`], `action=stall delay=<d>`, `action=drop`, `action=malformed\|overlong\|garbage` [`reply=<code>`] [`close`] |
 | `article` | `action=stall delay=<d>`, `action=drop`, `action=interject reply=<code> then=read\|close`; each after `bytes=<k>` |
 | `reply` | `reply=<code>` or `family=duplicate\|rejected\|toomany\|failed`, `store=yes\|no`, `close`; `action=stall delay=<d>` [`reply=<code>`]; `action=malformed\|overlong\|garbage\|drop` |
 | `propagation` | `action=hide` with `for=<d>`, `checks=<k>` or `never`: checks answer `430` |
@@ -160,10 +173,26 @@ seats are released when connections close. `LIMIT` lists both; `LIMIT OFF`
 clears them.
 
 `RESET` clears faults, limits and propagation holds, releases stalls, and
-restores the start posting settings. `METRICS POSTING` answers posting
+restores the start posting and `CHAOS` settings. `METRICS POSTING` answers posting
 counters as JSON; `METRICS RESET` also clears them and the event log.
 `EVENTS [n]` answers the last `n` (default 50, at most 1024) posting events,
-one `key=value` line each, then `.`.
+one `key=value` line each, then `.`. Every `STAT`, `HEAD`, `BODY` and
+`ARTICLE` is an event with `stage=check`, the command, the Message-ID and the
+status line sent (empty when the connection dropped), so a test can see which
+server a check reached.
+
+### Peering
+
+Two instances share no articles unless one names the other in `peers`. Each
+article an instance stores, by `POST` or `IHAVE`, is then offered to each peer
+`peer_delay` later, without delaying the poster's reply: the instance connects
+over loopback, sends `MODE PEER <its own address>`, logs in with its own
+credentials, and sends `IHAVE`. The peer needs `ihave=on`; `435` (it already
+has the article) ends the offer. An article a peer sent is never offered back
+to it. Each offer is an event on the offering instance with `cmd=IHAVE`,
+`stage=peer` and `reply="<peer> <last reply>"`, or `<peer> skipped: sender`;
+the peer records the `IHAVE` as usual, so a test waits on that event. A
+`propagation` fault on the peer hides the article there as for any post.
 
 ## Session limits
 

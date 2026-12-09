@@ -401,8 +401,9 @@ func TestReplyFaultsStoredOrNot(t *testing.T) {
 			} else {
 				expectClientLine(t, client, "430 No such article")
 			}
-			events, _, _ := server.PostingEvents(1)
-			if len(events) != 1 || events[0].Stored != testCase.stored || events[0].Fault != 1 || events[0].Reply != testCase.reply {
+			// The last two events are the faulted reply, then the STAT check.
+			events, _, _ := server.PostingEvents(2)
+			if len(events) != 2 || events[0].Stored != testCase.stored || events[0].Fault != 1 || events[0].Reply != testCase.reply || events[1].Stage != "check" {
 				t.Fatalf("event = %+v", events)
 			}
 		})
@@ -570,12 +571,15 @@ func TestGreetingFaultsAndLimits(t *testing.T) {
 	if greeting != "400 Server busy" {
 		t.Fatalf("greeting = %q", greeting)
 	}
+	// A refused greeting closes once the first line is not MODE CONTROL.
+	writeClientLine(t, client, "QUIT")
 	expectClosed(t, client)
 	control(t, controlClient, "FAULT ADD greeting reply=502")
 	client, greeting = dialGreeting(t, server.PlaintextAddr())
 	if greeting != "502 Service unavailable" {
 		t.Fatalf("greeting = %q", greeting)
 	}
+	writeClientLine(t, client, "QUIT")
 	expectClosed(t, client)
 	control(t, controlClient, "FAULT ADD greeting action=drop")
 	connection, err := net.DialTimeout("tcp", server.PlaintextAddr(), 2*time.Second)
@@ -583,9 +587,12 @@ func TestGreetingFaultsAndLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = connection.Close() })
-	expectClosed(t, &fixtureConnection{Conn: connection, reader: bufio.NewReader(connection)})
+	dropped := &fixtureConnection{Conn: connection, reader: bufio.NewReader(connection)}
+	writeClientLine(t, dropped, "QUIT")
+	expectClosed(t, dropped)
 
-	// The greeting limit counts every open connection, the control one too.
+	// The greeting limit counts every open session that is not a control
+	// channel; controlClient here is an ordinary session.
 	control(t, controlClient, "LIMIT GREETING n=2 reply=502 text=Too many connections")
 	first := dialFixtureClient(t, server.PlaintextAddr())
 	keepOpen(t, controlClient, first)
@@ -593,6 +600,7 @@ func TestGreetingFaultsAndLimits(t *testing.T) {
 	if greeting != "502 Too many connections" {
 		t.Fatalf("over the limit = %q", greeting)
 	}
+	writeClientLine(t, refused, "QUIT")
 	expectClosed(t, refused)
 	writeClientLine(t, controlClient, "LIMIT")
 	expectClientLine(t, controlClient, "290 2 limits follow")

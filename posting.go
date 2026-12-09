@@ -64,6 +64,11 @@ type PostingConfig struct {
 	// together. Zero means no cap.
 	RateBytesPerSecond     int64
 	UserRateBytesPerSecond int64
+	// Peers are loopback host:port addresses of other instances. An article
+	// this server stores is offered to each with IHAVE, PeerDelay after it is
+	// stored. Empty means the server shares nothing.
+	Peers     []string
+	PeerDelay time.Duration
 }
 
 func (config PostingConfig) strict() bool { return config.Mode == PostingStrict }
@@ -116,6 +121,14 @@ func (config PostingConfig) Validate() error {
 			return fmt.Errorf("invalid group %q", group)
 		}
 	}
+	for _, peer := range config.Peers {
+		if !loopbackAddress(peer) {
+			return fmt.Errorf("peer %q must be a loopback host:port", peer)
+		}
+	}
+	if config.PeerDelay < 0 {
+		return errors.New("peer_delay must not be negative")
+	}
 	if config.MaxArticleBytes < 0 || config.MaxGroups < 0 || config.RateBytesPerSecond < 0 || config.UserRateBytesPerSecond < 0 {
 		return errors.New("posting limits must not be negative")
 	}
@@ -143,6 +156,8 @@ func (config PostingConfig) String() string {
 		"ihave=" + onOff(config.IHave),
 		"rate=" + strconv.FormatInt(config.RateBytesPerSecond, 10),
 		"user_rate=" + strconv.FormatInt(config.UserRateBytesPerSecond, 10),
+		"peers=" + strings.Join(config.Peers, ";"),
+		"peer_delay=" + config.PeerDelay.String(),
 	}
 	return strings.Join(parts, ",")
 }
@@ -172,6 +187,7 @@ func applyPostingSettings(base PostingConfig, value string) (PostingConfig, erro
 	config := base
 	config.Groups = append([]string(nil), base.Groups...)
 	config.NoPostUsers = append([]string(nil), base.NoPostUsers...)
+	config.Peers = append([]string(nil), base.Peers...)
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return config, config.Validate()
@@ -215,6 +231,10 @@ func applyPostingSettings(base PostingConfig, value string) (PostingConfig, erro
 			config.RateBytesPerSecond, err = strconv.ParseInt(raw, 10, 64)
 		case "user_rate":
 			config.UserRateBytesPerSecond, err = strconv.ParseInt(raw, 10, 64)
+		case "peers":
+			config.Peers = splitList(raw)
+		case "peer_delay":
+			config.PeerDelay, err = time.ParseDuration(raw)
 		default:
 			return PostingConfig{}, fmt.Errorf("unknown posting option %q", name)
 		}

@@ -126,7 +126,7 @@ func (server *Server) handlePostingControl(writer *bufio.Writer, command, argume
 			return
 		}
 		_ = server.ResetPosting()
-		writeLine(writer, "290 Posting faults, limits and settings reset")
+		writeLine(writer, "290 Faults, limits, posting and chaos settings reset")
 	}
 }
 

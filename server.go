@@ -57,6 +57,7 @@ type Server struct {
 	events          *eventLog
 	postingCounters postingCounters
 	connectionIDs   atomic.Uint64
+	controlSessions atomic.Int64
 	generatedIDs    atomic.Uint64
 	startedAt       time.Time
 	clockMu         sync.RWMutex
@@ -230,36 +231,54 @@ func (server *Server) handleConnection(connection net.Conn) {
 		writeLine(writer, "502 Too many connections")
 		return
 	}
-	if limit := server.greetingLimit(); limit.limit > 0 && int(active) > limit.limit {
-		server.metrics.rejected.Add(1)
+	// A refused greeting closes the connection only after its first line,
+	// and only when that line is not MODE CONTROL: the test-control channel
+	// always gets in, whatever faults and limits are armed.
+	pending := ""
+	refused := false
+	if limit := server.greetingLimit(); limit.limit > 0 && int(active-server.controlSessions.Load()) > limit.limit {
 		server.postReply(sess, "", "", "greeting", strconv.Itoa(limit.code)+" "+limit.text, false, 0)
-		return
-	}
-	server.metrics.accepted.Add(1)
-	if server.roll(chaos.Greet400Percent) {
-		writeLine(writer, "400 service temporarily unavailable")
-		return
-	}
-	if fault := server.fire(faultEvent{stage: FaultGreeting}); fault != nil {
-		if fault.Action == ActionReply {
-			server.postReply(sess, "", "", "greeting", fault.replyLine(), false, fault.ID)
-		} else {
-			server.record(sess, "", "", "greeting", "", false, fault.ID)
-		}
-		return
-	}
-	if server.roll(chaos.Greet201Percent) || server.postingSettings().PostingDisabled {
-		writeLine(writer, "201 e2e-nntp ready (no posting)")
+		refused = true
 	} else {
-		writeLine(writer, "200 e2e-nntp ready (posting ok)")
+		server.metrics.accepted.Add(1)
+		if server.roll(chaos.Greet400Percent) {
+			writeLine(writer, "400 service temporarily unavailable")
+			return
+		}
+		if fault := server.fire(faultEvent{stage: FaultGreeting}); fault != nil {
+			if fault.Action == ActionReply {
+				server.postReply(sess, "", "", "greeting", fault.replyLine(), false, fault.ID)
+			} else {
+				server.record(sess, "", "", "greeting", "", false, fault.ID)
+			}
+			refused = true
+		}
 	}
-	if server.roll(chaos.DropConnection) {
-		return
+	if refused {
+		line, err := readLine(reader)
+		if err != nil || !server.config.EnableTestControl || !isControlDeclaration(splitCommand(line)) {
+			server.metrics.rejected.Add(1)
+			return
+		}
+		pending = line
+	} else {
+		if server.roll(chaos.Greet201Percent) || server.postingSettings().PostingDisabled {
+			writeLine(writer, "201 e2e-nntp ready (no posting)")
+		} else {
+			writeLine(writer, "200 e2e-nntp ready (posting ok)")
+		}
+		if server.roll(chaos.DropConnection) {
+			return
+		}
 	}
 
 	classified, control := false, false
 	for {
-		line, err := readLine(reader)
+		line, err := pending, error(nil)
+		if pending == "" {
+			line, err = readLine(reader)
+		}
+		pending = ""
 		if err != nil {
 			if errors.Is(err, errLineTooLong) {
 				writeLine(writer, "501 Line too long")
@@ -275,7 +294,11 @@ func (server *Server) handleConnection(connection net.Conn) {
 		if !classified {
 			classified = true
 			control = isControlDeclaration(command, argument)
-			if !control {
+			if control {
+				sess.control = true
+				server.controlSessions.Add(1)
+				defer server.controlSessions.Add(-1)
+			} else {
 				server.metrics.recordPeak(server.sessions.Add(1))
 				defer server.sessions.Add(-1)
 			}
@@ -287,6 +310,11 @@ func (server *Server) handleConnection(connection net.Conn) {
 		case "MODE":
 			if control && isControlDeclaration(command, argument) {
 				writeLine(writer, "200 Control channel, not counted as a session")
+				continue
+			}
+			if mode, address, _ := strings.Cut(argument, " "); strings.EqualFold(mode, "PEER") && address != "" {
+				sess.peerFrom = strings.TrimSpace(address)
+				writeLine(writer, "200 Peer noted")
 				continue
 			}
 			if strict && strings.EqualFold(strings.TrimSpace(argument), "READER") {
@@ -377,52 +405,65 @@ func (server *Server) handleConnection(connection net.Conn) {
 const strictHelpText = "CAPABILITIES\r\nMODE READER\r\nAUTHINFO USER <name>\r\nAUTHINFO PASS <password>\r\nGROUP <newsgroup>\r\nSTAT|HEAD|BODY|ARTICLE <message-id>\r\nPOST\r\nIHAVE <message-id>\r\nDATE\r\nHELP\r\nQUIT\r\n"
 
 // serveArticleCommand serves STAT, HEAD, BODY and ARTICLE as the server
-// always has. It reports false when the session must end.
+// always has, and records the status line it sent as a posting event. It
+// reports false when the session must end.
 func (server *Server) serveArticleCommand(sess *session, command, messageID string, chaos ChaosConfig) bool {
 	writer := sess.writer
+	keep := true
+	var reply string
 	switch command {
 	case "STAT":
 		server.metrics.recordStat(messageID)
-		if server.roll(chaos.StatShortPercent) {
+		exists := false
+		switch {
+		case server.roll(chaos.StatShortPercent):
 			server.metrics.recordStatChaos(messageID)
-			writeRaw(writer, []byte("22\r\n"))
-			return true
-		}
-		exists := server.store.exists(messageID)
-		if server.roll(chaos.StatBadCodePercent) {
+			reply = "22"
+		case func() bool { exists = server.store.exists(messageID); return server.roll(chaos.StatBadCodePercent) }():
 			server.metrics.recordStatChaos(messageID)
 			if exists {
-				writeRaw(writer, []byte("2\xff3 0 <"+messageID+">\r\n"))
+				reply = "2\xff3 0 <" + messageID + ">"
 			} else {
-				writeRaw(writer, []byte("4\xff0 No such article\r\n"))
+				reply = "4\xff0 No such article"
 			}
-			return true
+		case exists:
+			reply = "223 0 <" + messageID + ">"
+		default:
+			reply = "430 No such article"
 		}
-		if exists {
-			writeLine(writer, "223 0 <"+messageID+">")
-		} else {
-			writeLine(writer, "430 No such article")
-		}
+		writeRaw(writer, []byte(reply+"\r\n"))
 	case "HEAD":
+		reply = server.statusLine(messageID, "221")
 		server.handleHead(writer, messageID)
 	case "BODY":
-		if server.roll(chaos.ReauthBodyPercent) {
+		switch {
+		case server.roll(chaos.ReauthBodyPercent):
 			sess.reauthRequired = true
-			writeLine(writer, "480 Authentication required")
-			return true
-		}
-		if server.roll(chaos.DropConnection) {
-			return false
-		}
-		if server.roll(chaos.TimeoutBodyPercent) {
+			reply = "480 Authentication required"
+			writeLine(writer, reply)
+		case server.roll(chaos.DropConnection):
+			keep = false
+		case server.roll(chaos.TimeoutBodyPercent):
 			time.Sleep(90 * time.Second)
-			return false
+			keep = false
+		default:
+			reply = server.statusLine(messageID, "222")
+			keep = server.handleBody(writer, messageID, chaos)
 		}
-		return server.handleBody(writer, messageID, chaos)
 	case "ARTICLE":
+		reply = server.statusLine(messageID, "220")
 		server.handleArticle(writer, messageID)
 	}
-	return true
+	server.record(sess, command, messageID, "check", reply, false, 0)
+	return keep
+}
+
+// statusLine is the status line HEAD, BODY or ARTICLE sends for an article.
+func (server *Server) statusLine(messageID, found string) string {
+	if server.store.exists(messageID) {
+		return found + " 0 <" + messageID + ">"
+	}
+	return "430 No such article"
 }
 
 // writeCapabilities lists what this session may use. Compat mode keeps the
@@ -500,7 +541,7 @@ func (server *Server) handleAuthentication(sess *session, argument string, chaos
 		}
 		user := sess.pendingUser
 		sess.logins++
-		if fault := server.fire(faultEvent{stage: FaultAuth, user: user, ordinal: sess.logins}); fault != nil {
+		if fault := server.fireUnlessControl(sess, faultEvent{stage: FaultAuth, user: user, ordinal: sess.logins}); fault != nil {
 			sess.pendingUser, sess.authenticated = "", false
 			if fault.Action == ActionDrop {
 				server.record(sess, "AUTHINFO", "", "auth", "", false, fault.ID)
@@ -518,12 +559,16 @@ func (server *Server) handleAuthentication(sess *session, argument string, chaos
 			server.releaseUser(sess.claimed)
 			sess.claimed = ""
 		}
-		if limit := server.claimUser(user); limit != nil {
+		if sess.control {
+			// The control channel holds no seat and is never refused one.
+		} else if limit := server.claimUser(user); limit != nil {
 			sess.pendingUser, sess.authenticated = "", false
 			server.postReply(sess, "AUTHINFO", "", "auth", strconv.Itoa(limit.code)+" "+limit.text, false, 0)
 			return !limit.close
 		}
-		sess.claimed = user
+		if !sess.control {
+			sess.claimed = user
+		}
 		writeLine(writer, "281 Authentication accepted")
 		sess.pendingUser, sess.authenticated, sess.reauthRequired, sess.user = "", true, false, user
 	default:
