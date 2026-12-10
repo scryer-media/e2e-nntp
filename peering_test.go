@@ -1,6 +1,7 @@
 package nntp
 
 import (
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -163,6 +164,138 @@ func TestPeerWithoutIHaveIsRecorded(t *testing.T) {
 	compatPost(t, client, "refused-peer@example.test")
 	offered := awaitEvent(t, first, peerOffer("refused-peer@example.test"))
 	if !strings.HasSuffix(offered.Reply, " 500 Unknown command") {
+		t.Fatalf("offer = %+v", offered)
+	}
+}
+
+func TestResetCancelsDelayedPeerOffers(t *testing.T) {
+	clock := newFakeClock(true)
+	first := startPostingServer(t, PostingConfig{}, clock)
+	second := startPostingServer(t, PostingConfig{IHave: true}, newFakeClock(false))
+	setPeers(t, first, 20*time.Second, second)
+	client := dialFixtureClient(t, first.PlaintextAddr())
+	authenticateFixtureClient(t, client)
+	compatPost(t, client, "before-reset@example.test")
+	<-clock.waiting
+	control(t, client, "RESET")
+	// RESET has already ended the offer it cancelled.
+	events, _, _ := first.PostingEvents(0)
+	cancelled := false
+	for _, event := range events {
+		if event.Stage == "peer" && event.MessageID == "before-reset@example.test" {
+			cancelled = event.Reply == second.PlaintextAddr()+" cancelled: reset"
+		}
+	}
+	if !cancelled {
+		t.Fatalf("no cancelled offer in %+v", events)
+	}
+	clock.Advance(20 * time.Second)
+
+	// Offers scheduled after RESET are delivered as usual.
+	setPeers(t, first, 20*time.Second, second)
+	compatPost(t, client, "after-reset@example.test")
+	<-clock.waiting
+	clock.Advance(20 * time.Second)
+	awaitEvent(t, second, storedByIHave("after-reset@example.test"))
+	other := dialFixtureClient(t, second.PlaintextAddr())
+	authenticateFixtureClient(t, other)
+	writeClientLine(t, other, "STAT <before-reset@example.test>")
+	expectClientLine(t, other, "430 No such article")
+	for _, event := range func() []PostingEvent { events, _, _ := second.PostingEvents(0); return events }() {
+		if event.MessageID == "before-reset@example.test" && event.Command == "IHAVE" {
+			t.Fatalf("peer saw the cancelled offer: %+v", event)
+		}
+	}
+}
+
+func TestResetDropsAnOfferInFlight(t *testing.T) {
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silent.Close() })
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		connection, err := silent.Accept()
+		if err == nil {
+			accepted <- connection
+		}
+	}()
+	first := startPostingServer(t, PostingConfig{}, newFakeClock(false))
+	settings, _ := first.PostingSettings()
+	settings.Peers = []string{silent.Addr().String()}
+	if err := first.SetPosting(settings); err != nil {
+		t.Fatal(err)
+	}
+	client := dialFixtureClient(t, first.PlaintextAddr())
+	authenticateFixtureClient(t, client)
+	compatPost(t, client, "in-flight@example.test")
+	held := <-accepted
+	t.Cleanup(func() { _ = held.Close() })
+	control(t, client, "RESET")
+	offered := awaitEvent(t, first, peerOffer("in-flight@example.test"))
+	if offered.Reply != silent.Addr().String()+" cancelled: reset" {
+		t.Fatalf("offer = %+v", offered)
+	}
+}
+
+func TestPeerFeedIsExemptFromClientFaultsAndLimits(t *testing.T) {
+	first := startPostingServer(t, PostingConfig{}, newFakeClock(false))
+	second := startPostingServer(t, PostingConfig{IHave: true}, newFakeClock(false))
+	setPeers(t, first, 0, second)
+	controlClient := dialControl(t, second.PlaintextAddr(), "200 e2e-nntp ready (posting ok)")
+	seat := dialFixtureClient(t, second.PlaintextAddr())
+	authenticateFixtureClient(t, seat)
+	keepOpen(t, seat)
+	control(t, controlClient, "LIMIT USER n=1 reply=481 text=One at a time")
+	control(t, controlClient, "LIMIT GREETING n=1 reply=502 text=Full")
+	control(t, controlClient, "FAULT ADD greeting reply=502 sticky text=Closed")
+	control(t, controlClient, "FAULT ADD auth reply=481 sticky text=Locked out")
+	control(t, controlClient, "FAULT ADD command reply=436 sticky text=Try later")
+
+	client := dialFixtureClient(t, first.PlaintextAddr())
+	authenticateFixtureClient(t, client)
+	compatPost(t, client, "fed@example.test")
+	received := awaitEvent(t, second, storedByIHave("fed@example.test"))
+	if !received.Stored {
+		t.Fatalf("peer event = %+v", received)
+	}
+	offered := awaitEvent(t, first, peerOffer("fed@example.test"))
+	if offered.Reply != second.PlaintextAddr()+" 235 Article transferred OK" {
+		t.Fatalf("offer = %+v", offered)
+	}
+	// The same limits still refuse an ordinary client.
+	refused, greeting := dialGreeting(t, second.PlaintextAddr())
+	if greeting != "502 Full" {
+		t.Fatalf("ordinary greeting = %q", greeting)
+	}
+	writeClientLine(t, refused, "QUIT")
+	expectClosed(t, refused)
+
+	// With the limits off, the greeting fault is what the feed passes.
+	control(t, controlClient, "LIMIT OFF")
+	compatPost(t, client, "fed-again@example.test")
+	if received := awaitEvent(t, second, storedByIHave("fed-again@example.test")); !received.Stored {
+		t.Fatalf("peer event = %+v", received)
+	}
+	refused, greeting = dialGreeting(t, second.PlaintextAddr())
+	if greeting != "502 Closed" {
+		t.Fatalf("ordinary greeting = %q", greeting)
+	}
+	writeClientLine(t, refused, "QUIT")
+	expectClosed(t, refused)
+}
+
+// A propagation fault on the peer still applies: TestPropagationFaultHidesOnThePeer.
+func TestPeerFeedIsStillRefusedBySize(t *testing.T) {
+	first := startPostingServer(t, PostingConfig{}, newFakeClock(false))
+	second := startPostingServer(t, PostingConfig{IHave: true, Mode: PostingStrict, MaxArticleBytes: 64}, newFakeClock(false))
+	setPeers(t, first, 0, second)
+	client := dialFixtureClient(t, first.PlaintextAddr())
+	authenticateFixtureClient(t, client)
+	compatPost(t, client, "too-big@example.test")
+	offered := awaitEvent(t, first, peerOffer("too-big@example.test"))
+	if !strings.HasPrefix(offered.Reply, second.PlaintextAddr()+" 437 ") {
 		t.Fatalf("offer = %+v", offered)
 	}
 }

@@ -437,6 +437,7 @@ func (server *Server) ResetPosting() error {
 	if err := server.requireTestControl(); err != nil {
 		return err
 	}
+	server.cancelPeerOffers()
 	state := server.faults
 	state.mu.Lock()
 	state.faults = nil

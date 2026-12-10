@@ -27,7 +27,10 @@ type session struct {
 	control bool
 	// peerFrom is the address a peer announced with MODE PEER; articles it
 	// sends are not offered back to it.
-	peerFrom      string
+	peerFrom string
+	// peer marks a feed from another instance: MODE PEER as the first
+	// command. Greeting, auth, command and limit faults never apply to it.
+	peer          bool
 	groupSelected bool
 	posts         int
 	checks        int
@@ -35,10 +38,10 @@ type session struct {
 	bucket        rateBucket
 }
 
-// fireUnlessControl fires a fault for a session that is not the control
-// channel.
-func (server *Server) fireUnlessControl(sess *session, event faultEvent) *Fault {
-	if sess.control {
+// fireUnlessExempt fires a greeting, auth or command fault for a session
+// that is neither the control channel nor a peer feed.
+func (server *Server) fireUnlessExempt(sess *session, event faultEvent) *Fault {
+	if sess.control || sess.peer {
 		return nil
 	}
 	return server.fire(event)
@@ -135,7 +138,7 @@ func (server *Server) handlePosting(sess *session, command, argument string) boo
 	sess.posts++
 	event := faultEvent{command: command, messageID: messageID, user: sess.user, ordinal: sess.posts}
 	event.stage = FaultCommand
-	if fault := server.fire(event); fault != nil {
+	if fault := server.fireUnlessExempt(sess, event); fault != nil {
 		switch fault.Action {
 		case ActionReply, ActionMalformed, ActionOverlong, ActionGarbage:
 			reply := fault.wireReply()

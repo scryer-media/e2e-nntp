@@ -57,11 +57,15 @@ type Server struct {
 	events          *eventLog
 	postingCounters postingCounters
 	connectionIDs   atomic.Uint64
-	controlSessions atomic.Int64
-	generatedIDs    atomic.Uint64
-	startedAt       time.Time
-	clockMu         sync.RWMutex
-	clock           serverClock
+	// exemptSessions counts control channels and peer feeds, which no
+	// limit counts.
+	exemptSessions atomic.Int64
+	peersOnce      sync.Once
+	peers          *peerOffers
+	generatedIDs   atomic.Uint64
+	startedAt      time.Time
+	clockMu        sync.RWMutex
+	clock          serverClock
 }
 
 // Start binds configured listeners and serves until Close or context
@@ -236,7 +240,7 @@ func (server *Server) handleConnection(connection net.Conn) {
 	// always gets in, whatever faults and limits are armed.
 	pending := ""
 	refused := false
-	if limit := server.greetingLimit(); limit.limit > 0 && int(active-server.controlSessions.Load()) > limit.limit {
+	if limit := server.greetingLimit(); limit.limit > 0 && int(active-server.exemptSessions.Load()) > limit.limit {
 		server.postReply(sess, "", "", "greeting", strconv.Itoa(limit.code)+" "+limit.text, false, 0)
 		refused = true
 	} else {
@@ -256,7 +260,9 @@ func (server *Server) handleConnection(connection net.Conn) {
 	}
 	if refused {
 		line, err := readLine(reader)
-		if err != nil || !server.config.EnableTestControl || !isControlDeclaration(splitCommand(line)) {
+		command, argument := splitCommand(line)
+		exempt := isPeerDeclaration(command, argument) || (server.config.EnableTestControl && isControlDeclaration(command, argument))
+		if err != nil || !exempt {
 			server.metrics.rejected.Add(1)
 			return
 		}
@@ -294,10 +300,11 @@ func (server *Server) handleConnection(connection net.Conn) {
 		if !classified {
 			classified = true
 			control = isControlDeclaration(command, argument)
-			if control {
-				sess.control = true
-				server.controlSessions.Add(1)
-				defer server.controlSessions.Add(-1)
+			sess.control = control
+			sess.peer = isPeerDeclaration(command, argument)
+			if sess.control || sess.peer {
+				server.exemptSessions.Add(1)
+				defer server.exemptSessions.Add(-1)
 			} else {
 				server.metrics.recordPeak(server.sessions.Add(1))
 				defer server.sessions.Add(-1)
@@ -314,7 +321,7 @@ func (server *Server) handleConnection(connection net.Conn) {
 			}
 			if mode, address, _ := strings.Cut(argument, " "); strings.EqualFold(mode, "PEER") && address != "" {
 				sess.peerFrom = strings.TrimSpace(address)
-				writeLine(writer, "200 Peer noted")
+				writeLine(writer, peerNoted)
 				continue
 			}
 			if strict && strings.EqualFold(strings.TrimSpace(argument), "READER") {
@@ -495,6 +502,13 @@ func (server *Server) writeCapabilities(sess *session) {
 	writeLine(writer, ".")
 }
 
+// isPeerDeclaration reports a connection's MODE PEER <address>, which makes
+// it a peer feed only when it is the connection's first command.
+func isPeerDeclaration(command, argument string) bool {
+	mode, address, _ := strings.Cut(strings.TrimSpace(argument), " ")
+	return command == "MODE" && strings.EqualFold(mode, "PEER") && strings.TrimSpace(address) != ""
+}
+
 // isControlDeclaration reports a connection's MODE CONTROL, which only counts
 // when it is the connection's first command.
 func isControlDeclaration(command, argument string) bool {
@@ -541,7 +555,7 @@ func (server *Server) handleAuthentication(sess *session, argument string, chaos
 		}
 		user := sess.pendingUser
 		sess.logins++
-		if fault := server.fireUnlessControl(sess, faultEvent{stage: FaultAuth, user: user, ordinal: sess.logins}); fault != nil {
+		if fault := server.fireUnlessExempt(sess, faultEvent{stage: FaultAuth, user: user, ordinal: sess.logins}); fault != nil {
 			sess.pendingUser, sess.authenticated = "", false
 			if fault.Action == ActionDrop {
 				server.record(sess, "AUTHINFO", "", "auth", "", false, fault.ID)
@@ -559,14 +573,15 @@ func (server *Server) handleAuthentication(sess *session, argument string, chaos
 			server.releaseUser(sess.claimed)
 			sess.claimed = ""
 		}
-		if sess.control {
-			// The control channel holds no seat and is never refused one.
+		if sess.control || sess.peer {
+			// The control channel and a peer feed hold no seat and are never
+			// refused one.
 		} else if limit := server.claimUser(user); limit != nil {
 			sess.pendingUser, sess.authenticated = "", false
 			server.postReply(sess, "AUTHINFO", "", "auth", strconv.Itoa(limit.code)+" "+limit.text, false, 0)
 			return !limit.close
 		}
-		if !sess.control {
+		if !sess.control && !sess.peer {
 			sess.claimed = user
 		}
 		writeLine(writer, "281 Authentication accepted")

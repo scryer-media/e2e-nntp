@@ -172,8 +172,9 @@ than `n` connections are open. `LIMIT USER n=<n> [user=<name>] [reply=<code>]
 seats are released when connections close. `LIMIT` lists both; `LIMIT OFF`
 clears them.
 
-`RESET` clears faults, limits and propagation holds, releases stalls, and
-restores the start posting and `CHAOS` settings. `METRICS POSTING` answers posting
+`RESET` clears faults, limits and propagation holds, releases stalls,
+cancels this instance's pending peer offers (see Peering), and restores the
+start posting and `CHAOS` settings. `METRICS POSTING` answers posting
 counters as JSON; `METRICS RESET` also clears them and the event log.
 `EVENTS [n]` answers the last `n` (default 50, at most 1024) posting events,
 one `key=value` line each, then `.`. Every `STAT`, `HEAD`, `BODY` and
@@ -186,13 +187,28 @@ server a check reached.
 Two instances share no articles unless one names the other in `peers`. Each
 article an instance stores, by `POST` or `IHAVE`, is then offered to each peer
 `peer_delay` later, without delaying the poster's reply: the instance connects
-over loopback, sends `MODE PEER <its own address>`, logs in with its own
-credentials, and sends `IHAVE`. The peer needs `ihave=on`; `435` (it already
+over loopback, sends `MODE PEER <its own address>` before reading the
+greeting, logs in with its own credentials, and sends `IHAVE`. The peer needs `ihave=on`; `435` (it already
 has the article) ends the offer. An article a peer sent is never offered back
 to it. Each offer is an event on the offering instance with `cmd=IHAVE`,
 `stage=peer` and `reply="<peer> <last reply>"`, or `<peer> skipped: sender`;
-the peer records the `IHAVE` as usual, so a test waits on that event. A
-`propagation` fault on the peer hides the article there as for any post.
+the peer records the `IHAVE` as usual, so a test waits on that event.
+
+A connection whose first command is `MODE PEER <address>` is a peer feed and
+answers `200 Peer noted`. Like a control channel, it gets past a refused
+greeting, is not counted by session peaks or `LIMIT GREETING`, holds no
+`LIMIT USER` seat, and is exempt from `greeting`, `auth` and `command` faults,
+so faults armed for clients do not keep an article from a peer. `article`,
+`reply` and `propagation` faults still apply to it (a `propagation` fault on
+the peer hides the article there as for any post), and so do strict-mode size
+and validation refusals, which answer `437`.
+
+`RESET` cancels every offer the instance scheduled before it: an offer still
+waiting out `peer_delay` or not yet sending its article is dropped and
+recorded as `<peer> cancelled: reset`, and an article already sent whole waits
+for the peer's reply. `RESET` answers only once none of those offers is left
+running, so no earlier offer reaches a peer after it. A peer cannot tell which
+offers its sender scheduled, so `RESET` every peered instance between tests.
 
 ## Session limits
 
