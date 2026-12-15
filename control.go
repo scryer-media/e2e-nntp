@@ -156,6 +156,7 @@ type Metrics struct {
 	ActiveConnections  int64          `json:"active_connections"`
 	PeakConnections    int64          `json:"peak_connections"`
 	ConfiguredLimit    int            `json:"configured_limit"`
+	Posting            PostingMetrics `json:"posting"`
 }
 
 func (server *Server) requireTestControl() error {
@@ -185,6 +186,8 @@ func (server *Server) ResetMetrics() error {
 		return err
 	}
 	server.metrics.reset(server.sessions.Load())
+	server.postingCounters.reset()
+	server.events.reset()
 	return nil
 }
 
@@ -195,6 +198,7 @@ func (server *Server) Metrics() (Metrics, error) {
 	}
 	metrics := server.metrics.snapshot(server.sessions.Load())
 	metrics.ConfiguredLimit = server.currentChaos().MaxConnections
+	metrics.Posting = server.postingCounters.snapshot()
 	return metrics, nil
 }
 
