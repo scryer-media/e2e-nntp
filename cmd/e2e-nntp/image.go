@@ -96,7 +96,9 @@ func buildLocalImage(options imageBuildOptions) (imageResult, error) {
 	if err := os.WriteFile(filepath.Join(workspace, "Dockerfile"), []byte(dockerfile), 0o600); err != nil {
 		return imageResult{}, fmt.Errorf("write generated Dockerfile: %w", err)
 	}
-	if err := runCommand(workspace, nil, "docker", "build", "--platform", options.Platform, "--tag", options.Tag,
+	// --load: a container-driver builder keeps its result in the build cache
+	// unless told to put it in the engine's image store.
+	if err := runCommand(workspace, nil, "docker", "build", "--load", "--platform", options.Platform, "--tag", options.Tag,
 		"--label", "org.opencontainers.image.version="+moduleVersion,
 		"--label", "org.opencontainers.image.source="+modulePath,
 		"--label", "org.opencontainers.image.revision="+hex.EncodeToString(binaryDigest[:]),
